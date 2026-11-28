@@ -33,3 +33,7 @@ desktop.ini
 
 # derived from the confidential Excel
 results/gas_models/
+results/calibration/
+
+# local Claude context, not shared
+CLAUDE.md

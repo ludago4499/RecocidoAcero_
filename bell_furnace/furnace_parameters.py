@@ -183,4 +183,5 @@ LOAD_SCHEDULE = {
     'cooling_time': 20.0 * HOUR,    # MOCK
 }
 COLD_SPOT_MARGIN = 20.0             # MOCK: the charge is heated when the cold spot is within this of T_sat, in K
+CONTROL_MARGIN = 5.0             # ESTIMATE: control point set point is T_sat minus this, in K (decision log D14)
 
