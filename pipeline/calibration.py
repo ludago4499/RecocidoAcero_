@@ -5,7 +5,7 @@ Owner: feature/physical-model. See docs/decision_log.md, D11 to D13.
 
 The plant only records the net cycle time t_net (heating, soak and cooling), so the heating time of
 the model is compared with a heating target: phi (t_net - t_sat), where phi is the share of the cycle
-outside the soak that is heating (ESTIMATE, D11). The objective adds four terms, each divided by a
+outside the soak that is heating (ESTIMATE, D11). The objective adds weighted terms (WEIGHTS), each divided by a
 scale so they weigh about the same:
     level:  median model heating time minus median heating target, scale 1 h
     per_t:  slope of the model time on load mass minus phi times the plant slope, scale 0.05 h/t
@@ -43,7 +43,10 @@ PARAMETERS = {
 }
 DEFAULT_FREE = ('psi', 'xi', 'plates')
 SCALES = {'level': 1.0, 'per_t': 0.05, 'per_mm': 0.5, 'per_coil': 0.5}
-PHI = 0.5            # ESTIMATE: heating share of t_net - t_sat (D11)
+PHI = 0.7            # ESTIMATE: heating share of t_net - t_sat (D11, changed from 0.5 in D18)
+# Weight of each objective term (D18): per mm and per coil change sign between subsets of 30 charges
+# (D17), so by default only the level and the per tonne slope are fitted.
+WEIGHTS = {'level': 1.0, 'per_t': 1.0, 'per_mm': 0.0, 'per_coil': 0.0}
 BAY_A_MAX_BASE = 20  # bases 1 to 20 form bay A, 21 to 54 bay B (D8)
 
 # Measured cold spot maxima of Yang et al. (2025): coil: (temperature in K, time in h)
@@ -161,7 +164,7 @@ def plant_targets(*, table: pd.DataFrame) -> dict:
     return {'level': float(table['target_h'].median()), **slopes(table=table, target='target_h')}
 
 
-def mismatch(*, model: pd.Series, table: pd.DataFrame, targets: dict, level_weight: float = 1.0, soak_ok: pd.Series | None = None) -> dict:
+def mismatch(*, model: pd.Series, table: pd.DataFrame, targets: dict, weights: dict | None = None, soak_ok: pd.Series | None = None) -> dict:
     '''
     Compare model heating times with the plant targets.
 
@@ -169,7 +172,7 @@ def mismatch(*, model: pd.Series, table: pd.DataFrame, targets: dict, level_weig
         model:        model heating time in h, indexed by load_id (nan when the point never got there)
         table:        output of charge_table for the same charges
         targets:      output of plant_targets
-        level_weight: weight of the level term; 0 fits the slopes only (D13)
+        weights:      weight of each term (level, per_t, per_mm, per_coil), None for WEIGHTS
         soak_ok:      optional bool per charge, true when the cold spot is within COLD_SPOT_MARGIN of
                       T_sat at the end of the real soak; each failing share of 10 % adds 1 to J (D14)
 
@@ -188,11 +191,12 @@ def mismatch(*, model: pd.Series, table: pd.DataFrame, targets: dict, level_weig
         terms[key] = abs(fit[key] - targets[key]) / SCALES[key]
     soak_fail = 0.0 if soak_ok is None else float(1.0 - soak_ok.reindex(table.index).astype(float).mean())
     terms['soak'] = 10.0 * soak_fail
-    J = level_weight * terms['level'] + terms['per_t'] + terms['per_mm'] + terms['per_coil'] + terms['soak'] + 100.0 * missing
+    w = {**WEIGHTS, **(weights or {})}
+    J = sum(w[k] * terms[k] for k in ('level', 'per_t', 'per_mm', 'per_coil')) + terms['soak'] + 100.0 * missing
     return {'J': J, **{f'term_{k}': v for k, v in terms.items()}, 'level': level, **fit, 'missing': missing, 'soak_fail': soak_fail}
 
 
-def score(*, frame: pd.DataFrame, table: pd.DataFrame, targets: dict, control: str, level_weight: float = 1.0) -> dict:
+def score(*, frame: pd.DataFrame, table: pd.DataFrame, targets: dict, control: str, weights: dict | None = None) -> dict:
     '''
     Mismatch of one evaluator output for one control point (see mismatch).
 
@@ -201,7 +205,7 @@ def score(*, frame: pd.DataFrame, table: pd.DataFrame, targets: dict, control: s
         table:        output of charge_table for the same charges
         targets:      output of plant_targets
         control:      one of CONTROL_POINTS
-        level_weight: weight of the level term
+        weights:      weight of each term, None for WEIGHTS
 
     Returns:
         Dict from mismatch.
@@ -211,7 +215,7 @@ def score(*, frame: pd.DataFrame, table: pd.DataFrame, targets: dict, control: s
     '''
     if control not in CONTROL_POINTS:
         raise ValueError(f'control must be one of {CONTROL_POINTS}')
-    return mismatch(model=frame[f't_{control}'], table=table, targets=targets, level_weight=level_weight, soak_ok=frame[f'ok_{control}'])
+    return mismatch(model=frame[f't_{control}'], table=table, targets=targets, weights=weights, soak_ok=frame[f'ok_{control}'])
 
 
 def _init_worker(path: str | None) -> None:
@@ -273,23 +277,31 @@ class Evaluator:
         self.cache: dict[tuple, pd.DataFrame] = {}
         self.pool = ProcessPoolExecutor(max_workers=workers or os.cpu_count(), initializer=_init_worker, initargs=(None if excel_path is None else str(excel_path),))
 
-    def __call__(self, *, x: dict) -> pd.DataFrame:
+    def __call__(self, *, x: dict, ids: list[int] | None = None) -> pd.DataFrame:
         '''
-        Control times and soak checks of every charge for one parameter vector.
+        Control times and soak checks of the charges for one parameter vector.
+
+        Only charges not yet simulated with this x are run, so calibration charges can be evaluated
+        on every iteration and validation charges only when needed.
 
         Args:
-            x:  calibration parameters
+            x:      calibration parameters
+            ids:    charges to return, None for all charges of the evaluator
 
         Returns:
             Data frame indexed by load_id with t_probe, t_surface, t_cold (h) and ok_probe,
             ok_surface, ok_cold (see _heating_time).
         '''
+        ids = self.load_ids if ids is None else [int(i) for i in ids]
         key = tuple(sorted((k, round(float(v), 6)) for k, v in x.items()))
-        if key not in self.cache:
+        done = self.cache.get(key)
+        todo = [i for i in ids if done is None or i not in done.index]
+        if todo:
             furnace = furnace_with(x=x)
-            tasks = [(i, furnace, *self.settings) for i in self.load_ids]
-            self.cache[key] = pd.DataFrame.from_dict(dict(self.pool.map(_heating_time, tasks)), orient='index')
-        return self.cache[key]
+            tasks = [(i, furnace, *self.settings) for i in todo]
+            new = pd.DataFrame.from_dict(dict(self.pool.map(_heating_time, tasks)), orient='index')
+            self.cache[key] = new if done is None else pd.concat([done, new])
+        return self.cache[key].loc[ids]
 
     def close(self) -> None:
         '''
@@ -332,7 +344,7 @@ def make_neighbor(*, free: tuple[str, ...], step: float = 0.15) -> Callable[[dic
     return neighbor
 
 
-def calibrate(*, evaluator: Evaluator, table: pd.DataFrame, x0: dict, free: tuple[str, ...] = DEFAULT_FREE, n_iter: int = 150, T0: float | None = None, T_final: float = 0.05, step: float = 0.3, seed: int = 0, level_weight: float = 1.0, control: str = 'probe', log: Callable[[str], None] | None = print) -> dict:
+def calibrate(*, evaluator: Evaluator, table: pd.DataFrame, x0: dict, free: tuple[str, ...] = DEFAULT_FREE, n_iter: int = 150, T0: float | None = None, T_final: float = 0.05, step: float = 0.3, seed: int = 0, weights: dict | None = None, control: str = 'cold', log: Callable[[str], None] | None = print) -> dict:
     '''
     Calibrate the parameters on one set of charges with simulated annealing.
 
@@ -346,22 +358,24 @@ def calibrate(*, evaluator: Evaluator, table: pd.DataFrame, x0: dict, free: tupl
         T_final:   algorithm temperature at the last iteration
         step:      standard deviation of the log step of the neighbour
         seed:      random seed
-        level_weight: weight of the level term, 0 fits the slopes only
+        weights:   weight of each term, None for WEIGHTS
         control:   control point that starts the soak, one of CONTROL_POINTS (D14)
         log:       function that receives one progress line per iteration, None for silence
 
     Returns:
-        Dict from simulated_annealing.optimize plus targets, start (mismatch at x0) and best
-        (mismatch at x_best).
+        Dict from simulated_annealing.optimize plus targets, start (mismatch at x0), best
+        (mismatch at x_best), T0 and evaluated (every parameter vector tried, with its J).
     '''
     from pipeline.simulated_annealing import cooling_factor, estimate_initial_temperature
 
     targets = plant_targets(table=table)
     count = {'n': 0}
+    evaluated: list[dict] = []
 
     def objective(x: dict) -> float:
-        result = score(frame=evaluator(x=x), table=table, targets=targets, control=control, level_weight=level_weight)
+        result = score(frame=evaluator(x=x, ids=list(table.index)), table=table, targets=targets, control=control, weights=weights)
         count['n'] += 1
+        evaluated.append({**x, 'J': result['J']})
         if log is not None:
             values = ' '.join(f'{k}={v:.3f}' for k, v in x.items())
             log(f"[{count['n']:4d}] J={result['J']:.3f} {values}")
@@ -377,9 +391,10 @@ def calibrate(*, evaluator: Evaluator, table: pd.DataFrame, x0: dict, free: tupl
     alpha = cooling_factor(T0, T_final, max(n_iter, 2))
     out = optimize(objective=objective, x0=dict(x0), neighbor=neighbor, T0=T0, alpha=alpha, n_iter=n_iter, seed=seed)
     out['targets'] = targets
-    out['start'] = score(frame=evaluator(x=x0), table=table, targets=targets, control=control, level_weight=level_weight)
-    out['best'] = score(frame=evaluator(x=out['x_best']), table=table, targets=targets, control=control, level_weight=level_weight)
+    out['start'] = score(frame=evaluator(x=x0, ids=list(table.index)), table=table, targets=targets, control=control, weights=weights)
+    out['best'] = score(frame=evaluator(x=out['x_best'], ids=list(table.index)), table=table, targets=targets, control=control, weights=weights)
     out['T0'] = T0
+    out['evaluated'] = evaluated
     return out
 
 

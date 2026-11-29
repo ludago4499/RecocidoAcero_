@@ -129,6 +129,9 @@ FURNACE_TERNIUM = {
     'channel_model': 'scaled',                    # Option C, default from Nov 27 2026 (decision log D1, D10)
     'bottom_mode': 'base_convector',              # ESTIMATE: HICON type base, fits the plant data better than 'yang' (D3)
     'flow_scale': 0.33,                           # ESTIMATE: bore velocity about 40 m/s, rated 24.54 m3/s gives 121 m/s (D7)
+    'psi': 3.15,                                  # CALIBRATED Nov 28 2026, phi = 0.7, bay A, used for both bays (decision log D18)
+    'xi': 2.5,                                    # CALIBRATED Nov 28 2026, as psi
+    'psi_groups': {'plates': 1.0},                # CALIBRATED Nov 28 2026, plate multiplier
     # 'simple' keys below are kept so the old model can still be run with channel_model='simple'
     'channel_D': TERNIUM['bell_diameter'],        # Ternium: hydraulic diameter 2.451 m
     'channel_L': TERNIUM['operating_height'],     # Ternium: circulation length 5.250 m

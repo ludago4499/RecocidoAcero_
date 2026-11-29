@@ -44,7 +44,7 @@ def test_furnace_with() -> None:
     f = furnace_with(x={'psi': 2.0, 'xi': 1.5, 'plates': 1.8, 'flow_scale': 0.4})
     assert (f['psi'], f['xi'], f['flow_scale']) == (2.0, 1.5, 0.4)
     assert f['psi_groups']['plates'] == 1.8
-    assert FURNACE_TERNIUM.get('psi_groups', {}).get('plates') is None
+    assert FURNACE_TERNIUM['psi_groups']['plates'] == 1.0
     with pytest.raises(ValueError):
         furnace_with(x={'zeta': 1.0})
 
@@ -112,3 +112,26 @@ def test_parameter_sampling() -> None:
     xs = sample_parameters(n=300, centre={'psi': 4.9, 'xi': 1.2}, log_sd={'psi': 0.5, 'xi': 0.0}, rng=np.random.default_rng(0))
     assert all(PARAMETERS['psi'][0] <= x['psi'] <= PARAMETERS['psi'][1] for x in xs)
     assert all(x['xi'] == 1.2 for x in xs)
+
+
+def test_default_weights_ignore_noisy_slopes() -> None:
+    '''
+    By default a wrong per mm or per coil slope does not change J; with weights it does.
+    '''
+    t = table()
+    targets = plant_targets(table=t)
+    model = t['target_h'] + 0.5 * t['n_coils']
+    default = mismatch(model=model, table=t, targets=targets)
+    assert default['J'] == pytest.approx(default['term_level'])
+    weighted = mismatch(model=model, table=t, targets=targets, weights={'per_coil': 1.0})
+    assert weighted['J'] == pytest.approx(default['J'] + 1.0)
+
+
+def test_ensemble_from_calibration() -> None:
+    '''
+    Only vectors within tol of the best J are kept, without duplicates, best first.
+    '''
+    from pipeline.stochastic import ensemble_from_calibration
+
+    summary = {'evaluated': [{'psi': 2.0, 'J': 5.0}, {'psi': 3.0, 'J': 4.0}, {'psi': 3.0, 'J': 4.0}, {'psi': 1.0, 'J': 9.0}]}
+    assert ensemble_from_calibration(summary=summary, tol=1.0) == [{'psi': 3.0}, {'psi': 2.0}]

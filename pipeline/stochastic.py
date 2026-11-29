@@ -177,3 +177,38 @@ def summarize(*, samples: pd.DataFrame) -> dict:
         out.update({f'{col}_p10': q[0], f'{col}_p50': q[1], f'{col}_p90': q[2]})
     out['p_ok'] = float(samples['ok'].mean())
     return out
+
+
+def ensemble_from_calibration(*, summary: dict, tol: float = 1.0) -> list[dict]:
+    '''
+    Parameter vectors of one calibration that fit almost as well as the best one.
+
+    Every vector tried by the simulated annealing with J <= J_best + tol is kept (decision log D18).
+    A tol of 1 is worth about 1 h of level error or 0.05 h/t of slope error. This is a cheap stand in
+    for an ensemble of independent calibrations.
+
+    Args:
+        summary:    contents of best_<bay>_<control>.json (needs evaluated)
+        tol:        tolerance on J above the best value
+
+    Returns:
+        List of parameter dicts (without J), best first.
+
+    Raises:
+        ValueError if summary has no evaluated vectors or tol is negative.
+    '''
+    if tol < 0.0:
+        raise ValueError('tol cannot be negative')
+    evaluated = summary.get('evaluated') or []
+    if not evaluated:
+        raise ValueError('summary has no evaluated parameter vectors')
+    J_best = min(e['J'] for e in evaluated)
+    kept = sorted((e for e in evaluated if e['J'] <= J_best + tol), key=lambda e: e['J'])
+    unique, seen = [], set()
+    for e in kept:
+        x = {k: v for k, v in e.items() if k != 'J'}
+        key = tuple(sorted((k, round(v, 6)) for k, v in x.items()))
+        if key not in seen:
+            seen.add(key)
+            unique.append(x)
+    return unique

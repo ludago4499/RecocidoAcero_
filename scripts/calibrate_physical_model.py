@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from bell_furnace.metrics import CONTROL_POINTS  # noqa: E402
-from pipeline.calibration import DEFAULT_FREE, PARAMETERS, PHI, Evaluator, calibrate, charge_table, plant_targets, score, yang_check  # noqa: E402
+from pipeline.calibration import DEFAULT_FREE, PARAMETERS, PHI, WEIGHTS, Evaluator, calibrate, charge_table, plant_targets, score, yang_check  # noqa: E402
 from pipeline.data_processing import load_data  # noqa: E402
 
 OUTPUT = ROOT / 'results' / 'calibration'
@@ -71,27 +71,28 @@ def run_bay(*, bay: str, loads: pd.DataFrame, args: argparse.Namespace) -> dict:
     train, test = split(ids=in_bay, n_train=args.train, n_test=args.test, seed=args.seed)
     t_train = charge_table(loads=loads, load_ids=train, phi=args.phi)
     t_test = charge_table(loads=loads, load_ids=test, phi=args.phi)
-    x0 = {k: PARAMETERS[k][2] for k in PARAMETERS if k in args.free or k != 'flow_scale'}
-    if 'flow_scale' not in x0:
-        x0['flow_scale'] = PARAMETERS['flow_scale'][2]
+    x0 = {k: PARAMETERS[k][2] for k in PARAMETERS}
+    if args.start:
+        with open(args.start) as f:
+            x0.update(json.load(f)['x_best'])
 
     evaluator = Evaluator(load_ids=train + test)
     try:
         print(f'bay {bay}: {len(train)} calibration and {len(test)} validation charges, free {args.free}')
-        out = calibrate(evaluator=evaluator, table=t_train, x0=x0, free=tuple(args.free), n_iter=args.iters, seed=args.seed, step=args.step, level_weight=args.level_weight, control=args.control)
+        out = calibrate(evaluator=evaluator, table=t_train, x0=x0, free=tuple(args.free), n_iter=args.iters, seed=args.seed, step=args.step, weights=args.weights, control=args.control)
         test_targets = plant_targets(table=t_test)
         validation = {
-            'start': score(frame=evaluator(x=x0), table=t_test, targets=test_targets, control=args.control, level_weight=args.level_weight),
-            'best': score(frame=evaluator(x=out['x_best']), table=t_test, targets=test_targets, control=args.control, level_weight=args.level_weight),
+            'start': score(frame=evaluator(x=x0, ids=test), table=t_test, targets=test_targets, control=args.control, weights=args.weights),
+            'best': score(frame=evaluator(x=out['x_best'], ids=test), table=t_test, targets=test_targets, control=args.control, weights=args.weights),
         }
     finally:
         evaluator.close()
 
     OUTPUT.mkdir(parents=True, exist_ok=True)
     pd.DataFrame(out['history']).to_csv(OUTPUT / f'history_{bay}_{args.control}.csv', index=False)
-    summary = {'bay': bay, 'control': args.control, 'phi': args.phi, 'level_weight': args.level_weight, 'x0': x0, 'x_best': out['x_best'], 'T0': out['T0'], 'n_evaluations': out['n_evaluations'], 'acceptance_rate': out['acceptance_rate'],
+    summary = {'bay': bay, 'control': args.control, 'phi': args.phi, 'weights': {**WEIGHTS, **args.weights}, 'x0': x0, 'x_best': out['x_best'], 'T0': out['T0'], 'n_evaluations': out['n_evaluations'], 'acceptance_rate': out['acceptance_rate'],
                'targets_calibration': out['targets'], 'calibration': {'start': out['start'], 'best': out['best']}, 'targets_validation': test_targets, 'validation': validation,
-               'train_ids': train, 'test_ids': test}
+               'evaluated': out['evaluated'], 'train_ids': train, 'test_ids': test, 'seed': args.seed, 'iters': args.iters}
     with open(OUTPUT / f'best_{bay}_{args.control}.json', 'w') as f:
         json.dump(summary, f, indent=2, default=float)
     return summary
@@ -108,12 +109,14 @@ def main() -> None:
     parser.add_argument('--iters', type=int, default=150, help='simulated annealing iterations')
     parser.add_argument('--free', nargs='+', default=list(DEFAULT_FREE), choices=list(PARAMETERS))
     parser.add_argument('--phi', type=float, default=PHI, help='heating share of t_net - t_sat')
-    parser.add_argument('--control', choices=list(CONTROL_POINTS), default='probe', help='control point that starts the soak')
-    parser.add_argument('--level-weight', type=float, default=1.0, help='weight of the level term, 0 fits the slopes only')
+    parser.add_argument('--control', choices=list(CONTROL_POINTS), default='cold', help='control point that starts the soak')
+    parser.add_argument('--weights', nargs='*', default=[], help='term=weight pairs, e.g. per_mm=1 per_coil=1 (default: level and per_t only)')
     parser.add_argument('--step', type=float, default=0.3, help='log step of the neighbour')
     parser.add_argument('--seed', type=int, default=0)
+    parser.add_argument('--start', default=None, help='best_<bay>_<control>.json of an earlier run to start from')
     parser.add_argument('--yang', action='store_true', help='also run the paper case check')
     args = parser.parse_args()
+    args.weights = {k: float(v) for k, v in (pair.split('=') for pair in args.weights)}
 
     _, loads = load_data()
     bays = ['A', 'B'] if args.bay == 'all' else [args.bay]
