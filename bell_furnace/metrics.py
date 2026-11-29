@@ -17,13 +17,21 @@ cooler hood, no data on its gas), so the two numbers are compared by trend, not 
 import numpy as np
 
 try:
-    from .furnace_parameters import COLD_SPOT_MARGIN
+    from .furnace_parameters import COLD_SPOT_MARGIN, CONTROL_MARGIN, TERNIUM
     from .properties import steel_properties
     from .solver import make_h_function, make_lambda_r_function, simulate_stack, time_to_reach
 except ImportError:
-    from furnace_parameters import COLD_SPOT_MARGIN
+    from furnace_parameters import COLD_SPOT_MARGIN, CONTROL_MARGIN, TERNIUM
     from properties import steel_properties
     from solver import make_h_function, make_lambda_r_function, simulate_stack, time_to_reach
+
+# Where the soak timer may start (decision log D14). The plant soak is a fixed timer (479 to 480 min
+# in 366 of 520 valid charges, no correlation with mass, thickness or coil count), started when a
+# control point reaches its set point. Ternium did not say which point, so three candidates:
+#   'probe':   Ternium probe, coil 1, 25 in from the inner diameter, mid height, reaches T_contact (1175 F)
+#   'surface': outer surface of coil 1 at mid height reaches T_sat - CONTROL_MARGIN
+#   'cold':    cold spot of the whole stack reaches T_sat - COLD_SPOT_MARGIN (old definition)
+CONTROL_POINTS = ('probe', 'surface', 'cold')
 
 _trapezoid = getattr(np, 'trapezoid', None) or np.trapz  # numpy 2 renamed trapz
 
@@ -101,7 +109,8 @@ def stack_metrics(*, case: dict, results: list[dict], margin: float = COLD_SPOT_
     Returns:
         Dict with keys t_heat_cold, t_heat_mean (s, nan if not reached inside the run),
         slowest_coil (1 is the bottom, 0 if not reached), dT_max (K), energy (J), t_model (s, nan
-        if t_sat is not known), t_heat_coils (list, s, per coil) and reached (bool).
+        if t_sat is not known), t_heat_coils (list, s, per coil), reached (bool) and the control
+        times t_probe, t_surface, t_cold (s, see control_times).
     '''
     time = results[0]['time']
     target = case['T_hold'] - margin
@@ -118,7 +127,10 @@ def stack_metrics(*, case: dict, results: list[dict], margin: float = COLD_SPOT_
     heating = time <= (t_heat_cold if reached else time[-1])
     t_sat = case.get('load', {}).get('t_sat', np.nan)
 
+    controls = control_times(case=case, results=results)
+
     return {
+        **controls,
         't_heat_cold': t_heat_cold,
         't_heat_mean': time_to_reach(time=time, values=T_mean, target=target),
         'slowest_coil': slowest,
@@ -128,3 +140,70 @@ def stack_metrics(*, case: dict, results: list[dict], margin: float = COLD_SPOT_
         't_heat_coils': t_heat_coils,
         'reached': reached,
     }
+
+
+def _point_history(*, mesh: dict, result: dict, r: float) -> np.ndarray:
+    '''
+    Temperature history at radius r and mid height of one coil.
+
+    Args:
+        mesh:   mesh dict of the coil
+        result: result dict of the coil from solver.simulate_stack
+        r:      radius in m, clipped to the coil
+
+    Returns:
+        Temperatures in K, one per saved time.
+    '''
+    r = float(np.clip(r, mesh['r'][0], mesh['r'][-1]))
+    T = result['T'][:, result['T'].shape[1] // 2, :]
+    j = int(np.clip(np.searchsorted(mesh['r'], r) - 1, 0, len(mesh['r']) - 2))
+    w = (r - mesh['r'][j]) / (mesh['r'][j + 1] - mesh['r'][j])
+    return (1.0 - w) * T[:, j] + w * T[:, j + 1]
+
+
+def control_times(*, case: dict, results: list[dict]) -> dict:
+    '''
+    Time at which each candidate control point reaches its set point (see CONTROL_POINTS).
+
+    Args:
+        case:    case dict used for the run (needs meshes and T_hold)
+        results: result dicts from run_case, bottom coil first
+
+    Returns:
+        Dict with t_probe, t_surface and t_cold in s (nan if not reached inside the run).
+    '''
+    time = results[0]['time']
+    mesh = case['meshes'][0]
+    probe = _point_history(mesh=mesh, result=results[0], r=mesh['r'][0] + TERNIUM['probe_offset'])
+    surface = _point_history(mesh=mesh, result=results[0], r=mesh['r'][-1])
+    T_cold = np.min([r['T_min'] for r in results], axis=0)
+    return {
+        't_probe': time_to_reach(time=time, values=probe, target=min(TERNIUM['T_contact'], case['T_hold'] - CONTROL_MARGIN)),
+        't_surface': time_to_reach(time=time, values=surface, target=case['T_hold'] - CONTROL_MARGIN),
+        't_cold': time_to_reach(time=time, values=T_cold, target=case['T_hold'] - COLD_SPOT_MARGIN),
+    }
+
+
+def soak_check(*, case: dict, results: list[dict], t_start: float, t_soak: float) -> dict:
+    '''
+    State of the stack at the end of a soak that starts at t_start and lasts t_soak.
+
+    Args:
+        case:    case dict used for the run
+        results: result dicts from run_case, bottom coil first
+        t_start: start of the soak in s (a control time)
+        t_soak:  soak duration in s
+
+    Returns:
+        Dict with T_cold_end (coldest point of the stack at the end of the soak, K), gap (T_hold minus
+        T_cold_end, K) and ok (true when gap <= COLD_SPOT_MARGIN). nan and false when the soak ends
+        after the run or t_start is nan.
+    '''
+    time = results[0]['time']
+    t_end = t_start + t_soak
+    if not np.isfinite(t_end) or t_end > time[-1]:
+        return {'T_cold_end': float('nan'), 'gap': float('nan'), 'ok': False}
+    T_cold = np.min([r['T_min'] for r in results], axis=0)
+    T_end = float(np.interp(t_end, time, T_cold))
+    gap = case['T_hold'] - T_end
+    return {'T_cold_end': T_end, 'gap': gap, 'ok': bool(gap <= COLD_SPOT_MARGIN)}

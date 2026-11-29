@@ -30,3 +30,17 @@ venv/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# derived from the confidential Excel
+results/gas_models/
+results/calibration/
+
+# local Claude context, not shared
+CLAUDE.md
+
+# derived from the confidential Excel
+results/predictive/
+results/private/
+results/comparison_final/
+results/physical_final/
+results/report_final/
