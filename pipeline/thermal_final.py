@@ -18,6 +18,11 @@ SCHEDULE=load_schedule(T_sat=SCHEDULE_TERNIUM['T_hold'],t_sat=0)
 CASES=[(2,'A','none'),(2,'D','preserve'),(2,'D','half'),(3,'A','none'),(3,'E','p25'),(2,'C','none')]
 
 
+def _version(name):
+    try:return version(name)
+    except Exception:return None  # package not installed (CoolProp is only needed to rebuild the H2 table)
+
+
 def simulate(job):
     key,coils,mesh,folder=job
     path=folder/(key+'.json')
@@ -109,6 +114,6 @@ def run(excel,stats,out):
     s['ahorro_termico_pct']=100*(1-s.calentamiento_h/s.inventory.map(before))
     s['clasificacion']=['histórica' if a=='A' else 'inconcluso' if not np.isfinite(b) else 'coincidencia favorable' if b>0 and c>0 else 'mejora exclusivamente estadística' if c>0 else 'mejora exclusivamente térmica' if b>0 else 'inconcluso' for a,b,c in zip(s.scenario,s.ahorro_termico_pct,s.saved_pct)]
     s.to_csv(out/'comparacion.csv')
-    meta=dict(revision='9ac163dc14221a6b014148ba8fe5c7e8d99f7fb5',schedule=SCHEDULE,margin_K=COLD_SPOT_MARGIN,furnace=FURNACE_TERNIUM,contact=CONTACT_TERNIUM,dt_max_s=300,save_s=600,meshes=[[11,15],[15,21]],seconds=perf_counter()-started,unique_jobs=len(tasks),packages={n:version(n) for n in ['numpy','pandas','matplotlib','CoolProp']})
+    meta=dict(revision='9ac163dc14221a6b014148ba8fe5c7e8d99f7fb5',schedule=SCHEDULE,margin_K=COLD_SPOT_MARGIN,furnace=FURNACE_TERNIUM,contact=CONTACT_TERNIUM,dt_max_s=300,save_s=600,meshes=[[11,15],[15,21]],seconds=perf_counter()-started,unique_jobs=len(tasks),packages={n:_version(n) for n in ['numpy','pandas','matplotlib','CoolProp']})
     (out/'manifest.json').write_text(json.dumps(meta,indent=2,default=str),encoding='utf8')
     return out
