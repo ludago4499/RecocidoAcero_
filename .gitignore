@@ -37,3 +37,7 @@ results/calibration/
 
 # local Claude context, not shared
 CLAUDE.md
+
+# derived from the confidential Excel
+results/predictive/
+results/private/
